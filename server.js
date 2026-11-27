@@ -14,6 +14,7 @@ const { createClient } = require('@supabase/supabase-js');
 
 const VERIFY_TOKEN = 'drmina2024';
 
+const META_APP_SECRET = process.env.META_APP_SECRET;
 const WA_TOKEN = process.env.WA_TOKEN;
 const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID;
 const WA_API_VERSION = process.env.WA_API_VERSION || 'v25.0';
@@ -132,6 +133,27 @@ function readRequestBody(request, maxBytes = 1_000_000) {
     request.on('end', () => resolve(body));
     request.on('error', reject);
   });
+}
+
+// Preserve exact request bytes for Meta HMAC verification.
+async function readWebhookBytes(request, maxBytes = 1_000_000) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > maxBytes) throw new Error('Webhook body too large.');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function verifyMetaSignature(rawBody, signature) {
+  if (!META_APP_SECRET || typeof signature !== 'string' ||
+      !/^sha256=[a-f0-9]{64}$/i.test(signature)) return false;
+  const expected = crypto.createHmac('sha256', META_APP_SECRET)
+    .update(rawBody).digest();
+  const supplied = Buffer.from(signature.slice(7), 'hex');
+  return crypto.timingSafeEqual(expected, supplied);
 }
 
 function parseCookies(request) {
@@ -2238,9 +2260,25 @@ const server = http.createServer(async (request, response) => {
   /* Receive WhatsApp webhook messages only */
 
   if (request.method === 'POST' && url.pathname === '/') {
+    if (!META_APP_SECRET) {
+      console.error('Webhook rejected: META_APP_SECRET not configured.');
+      sendJson(response, 503, { success: false, error: 'Webhook unavailable.' });
+      return;
+    }
+    let rawBody;
     try {
-      const body = await readRequestBody(request);
-      const data = JSON.parse(body);
+      rawBody = await readWebhookBytes(request);
+    } catch (_) {
+      if (!response.destroyed) sendJson(response, 400, { success: false, error: 'Invalid webhook body.' });
+      return;
+    }
+    if (!verifyMetaSignature(rawBody, request.headers['x-hub-signature-256'])) {
+      console.warn('Webhook rejected: missing or invalid Meta signature.');
+      sendJson(response, 403, { success: false, error: 'Invalid webhook signature.' });
+      return;
+    }
+    try {
+      const data = JSON.parse(rawBody.toString('utf8'));
 
       const webhookValue =
         data.entry?.[0]
