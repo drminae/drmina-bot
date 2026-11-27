@@ -1725,6 +1725,44 @@ async function getCampaignReservationReadiness(response) {
   }
 }
 
+// Reservation primitive: a single INSERT, never a check-then-insert.
+// Only future trusted, verified consent records may supply these flags.
+async function reserveCampaignRecipient({ campaignId, phone, consentAttested, optedOut }) {
+  if (!supabase) throw new Error('Reservation database unavailable.');
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(campaignId) ||
+      !/^[0-9]{10,15}$/.test(phone) || consentAttested !== true || optedOut !== false) {
+    throw new Error('Invalid reservation or consent not established.');
+  }
+  const { data, error } = await supabase.from('patient_connect_send_reservations')
+    .insert({ campaign_id: campaignId, phone, consent_attested: true, opted_out: false, state: 'reserved' })
+    .select('id').single();
+  if (error?.code === '23505') return { reserved: false, duplicate: true };
+  if (error || !data?.id) throw new Error('Reservation failed; sending must remain blocked.');
+  return { reserved: true, id: data.id };
+}
+
+// Synthetic dry run only: no user-supplied recipients and no Meta API call.
+async function testCampaignReservation(response) {
+  const campaignId = crypto.randomUUID();
+  const phone = '0000000000'; // deliberately non-dialable synthetic identifier
+  let result;
+  try {
+    const args = { campaignId, phone, consentAttested: true, optedOut: false };
+    const attempts = await Promise.allSettled([reserveCampaignRecipient(args), reserveCampaignRecipient(args)]);
+    const successes = attempts.filter(x => x.status === 'fulfilled' && x.value.reserved).length;
+    const duplicates = attempts.filter(x => x.status === 'fulfilled' && x.value.duplicate).length;
+    result = { success: successes === 1 && duplicates === 1, reservationsCreated: successes, duplicatesBlocked: duplicates, messagesSent: 0, bulkSending: 'locked' };
+  } catch (_) {
+    result = { success: false, messagesSent: 0, bulkSending: 'locked' };
+  }
+  try {
+    const { error } = await supabase.from('patient_connect_send_reservations').delete().eq('campaign_id', campaignId).eq('phone', phone);
+    if (error) throw error;
+    result.cleanup = 'complete';
+  } catch (_) { result.cleanup = 'failed'; result.success = false; result.syntheticCampaignId = campaignId; }
+  sendJson(response, result.success ? 200 : 503, result);
+}
+
 const server = http.createServer(async (request, response) => {
   const url = new URL(
     request.url,
@@ -1858,6 +1896,23 @@ const server = http.createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/api/campaigns/reservations/check') {
     if (!requireAuthentication(request, response, true)) return;
     await getCampaignReservationReadiness(response);
+    return;
+  }
+
+  /* Explicit authenticated synthetic reservation test; never sends messages. */
+  if (request.method === 'POST' && url.pathname === '/api/campaigns/reservations/test') {
+    if (!requireAuthentication(request, response, true)) return;
+    try {
+      const body = JSON.parse(await readRequestBody(request, 1024));
+      if (body.confirm !== 'TEST_RESERVATION_ONLY') return sendJson(response, 400, { success: false });
+      await testCampaignReservation(response);
+    } catch (_) { sendJson(response, 400, { success: false }); }
+    return;
+  }
+  if (request.method === 'GET' && url.pathname === '/campaigns/reservation-test') {
+    if (!requireAuthentication(request, response)) return;
+    response.writeHead(200, {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
+    response.end(`<!doctype html><meta charset="utf-8"><title>Reservation test</title><h1>Duplicate protection dry run</h1><p>No WhatsApp messages will be sent.</p><button id="run">Run dry test</button><pre id="result"></pre><script>document.getElementById('run').onclick=async function(){this.disabled=true;try{const r=await fetch('/api/campaigns/reservations/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'TEST_RESERVATION_ONLY'})});document.getElementById('result').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('result').textContent='Test request failed'}finally{this.disabled=false}};</script>`);
     return;
   }
 
