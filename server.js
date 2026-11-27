@@ -1741,6 +1741,29 @@ async function reserveCampaignRecipient({ campaignId, phone, consentAttested, op
   return { reserved: true, id: data.id };
 }
 
+// Read authoritative consent from the permanent registry; fail closed.
+async function getCampaignConsent(phone) {
+  if (!supabase || !/^[0-9]{10,15}$/.test(phone)) throw new Error('Consent lookup unavailable.');
+  const { data, error } = await supabase.from('patient_connect_contacts')
+    .select('consent_verified,consent_date,consent_source,consent_verified_by,opted_out')
+    .eq('phone', phone).maybeSingle();
+  if (error) throw new Error('Consent lookup failed.');
+  return { consentAttested: data?.consent_verified === true && Boolean(data.consent_date && data.consent_source && data.consent_verified_by), optedOut: data?.opted_out !== false };
+}
+
+// Read-only registry readiness check: no patient records returned or modified.
+async function checkContactRegistry(response) {
+  try {
+    if (!supabase) throw new Error('Database unavailable.');
+    const { error } = await supabase.from('patient_connect_contacts')
+      .select('phone,consent_verified,consent_date,consent_source,consent_verified_by,opted_out', { head: true, count: 'exact' }).limit(1);
+    if (error) throw error;
+    sendJson(response, 200, { success: true, contactRegistry: 'accessible', messagesSent: 0, bulkSending: 'locked', testVersion: 'registry-read-v1' });
+  } catch (_) {
+    sendJson(response, 503, { success: false, contactRegistry: 'unavailable', messagesSent: 0, bulkSending: 'locked' });
+  }
+}
+
 // Synthetic dry run only: no user-supplied recipients and no Meta API call.
 async function testCampaignReservation(response) {
   const campaignId = crypto.randomUUID();
@@ -1904,6 +1927,12 @@ const server = http.createServer(async (request, response) => {
       'X-Content-Type-Options': 'nosniff'
     });
     response.end(fs.readFileSync(path.join(__dirname, 'campaigns.html')));
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/campaigns/contacts/check') {
+    if (!requireAuthentication(request, response, true)) return;
+    await checkContactRegistry(response);
     return;
   }
 
