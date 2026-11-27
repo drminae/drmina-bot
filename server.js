@@ -1751,12 +1751,27 @@ async function testCampaignReservation(response) {
     const attempts = await Promise.allSettled([reserveCampaignRecipient(args), reserveCampaignRecipient(args)]);
     const successes = attempts.filter(x => x.status === 'fulfilled' && x.value.reserved).length;
     const duplicates = attempts.filter(x => x.status === 'fulfilled' && x.value.duplicate).length;
-    result = { success: successes === 1 && duplicates === 1, reservationsCreated: successes, duplicatesBlocked: duplicates, messagesSent: 0, bulkSending: 'locked' };
+    const blocked = async (flags, testPhone) => {
+      try {
+        await reserveCampaignRecipient({ campaignId, phone: testPhone, ...flags });
+        return false;
+      } catch (error) {
+        return error.message === 'Invalid reservation or consent not established.';
+      }
+    };
+    const consentBlocked = await blocked({ consentAttested: false, optedOut: false }, '0000000001');
+    const optOutBlocked = await blocked({ consentAttested: true, optedOut: true }, '0000000002');
+    const { count, error: countError } = await supabase.from('patient_connect_send_reservations')
+      .select('id', { head: true, count: 'exact' }).eq('campaign_id', campaignId);
+    if (countError) throw countError;
+    result = { success: successes === 1 && duplicates === 1 && consentBlocked && optOutBlocked && count === 1,
+      reservationsCreated: successes, duplicatesBlocked: duplicates, consentBlocked, optOutBlocked,
+      ledgerRows: count, messagesSent: 0, bulkSending: 'locked', testVersion: 'consent-optout-v2' };
   } catch (_) {
     result = { success: false, messagesSent: 0, bulkSending: 'locked' };
   }
   try {
-    const { error } = await supabase.from('patient_connect_send_reservations').delete().eq('campaign_id', campaignId).eq('phone', phone);
+    const { error } = await supabase.from('patient_connect_send_reservations').delete().eq('campaign_id', campaignId);
     if (error) throw error;
     result.cleanup = 'complete';
   } catch (_) { result.cleanup = 'failed'; result.success = false; result.syntheticCampaignId = campaignId; }
@@ -1912,7 +1927,7 @@ const server = http.createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/campaigns/reservation-test') {
     if (!requireAuthentication(request, response)) return;
     response.writeHead(200, {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
-    response.end(`<!doctype html><meta charset="utf-8"><title>Reservation test</title><h1>Duplicate protection dry run</h1><p>No WhatsApp messages will be sent.</p><button id="run">Run dry test</button><pre id="result"></pre><script>document.getElementById('run').onclick=async function(){this.disabled=true;try{const r=await fetch('/api/campaigns/reservations/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'TEST_RESERVATION_ONLY'})});document.getElementById('result').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('result').textContent='Test request failed'}finally{this.disabled=false}};</script>`);
+    response.end(`<!doctype html><meta charset="utf-8"><title>Reservation test</title><h1>Duplicate, consent and opt-out protection dry run (v2)</h1><p>No WhatsApp messages will be sent.</p><button id="run">Run dry test</button><pre id="result"></pre><script>document.getElementById('run').onclick=async function(){this.disabled=true;try{const r=await fetch('/api/campaigns/reservations/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'TEST_RESERVATION_ONLY'})});document.getElementById('result').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('result').textContent='Test request failed'}finally{this.disabled=false}};</script>`);
     return;
   }
 
