@@ -1801,6 +1801,49 @@ async function testCampaignReservation(response) {
   sendJson(response, result.success ? 200 : 503, result);
 }
 
+// Synthetic registry integration test. Never calls WhatsApp.
+async function testContactRegistry(response) {
+  const phones = Array.from({length: 4}, () => '000' + crypto.randomInt(100000000, 999999999));
+  const owned = [];
+  const result = {success: false, messagesSent: 0, bulkSending: 'locked', testVersion: 'registry-write-v1'};
+  const allowed = async phone => {
+    const flags = await getCampaignConsent(phone);
+    return flags.consentAttested === true && flags.optedOut === false;
+  };
+  try {
+    if (!supabase || new Set(phones).size !== 4) throw new Error('Test setup failed');
+    const table = () => supabase.from('patient_connect_contacts');
+    const {data: existing, error: lookupError} = await table().select('phone').in('phone', phones);
+    if (lookupError || existing.length) throw new Error('Synthetic identifier collision or lookup failure');
+    const evidence = {consent_verified: true, consent_date: new Date().toISOString(), consent_source: 'SYNTHETIC_TEST', consent_verified_by: 'SYNTHETIC_TEST'};
+    for (const [i, flags] of [evidence, {consent_verified:false}, {...evidence, opted_out:true}].entries()) {
+      const {error} = await table().insert({phone:phones[i], ...flags});
+      if (error) throw new Error('Synthetic insert failed');
+      owned.push(phones[i]);
+    }
+    result.verifiedAllowed = await allowed(phones[0]);
+    result.unverifiedBlocked = !(await allowed(phones[1]));
+    result.optedOutBlocked = !(await allowed(phones[2]));
+    result.unknownBlocked = !(await allowed(phones[3]));
+    const {error: updateError} = await table().update({opted_out:true, opted_out_at:new Date().toISOString(), updated_at:new Date().toISOString()}).eq('phone',phones[0]);
+    if (updateError) throw new Error('Synthetic update failed');
+    result.revokedConsentBlocked = !(await allowed(phones[0]));
+    result.success = ['verifiedAllowed','unverifiedBlocked','optedOutBlocked','unknownBlocked','revokedConsentBlocked'].every(k => result[k] === true);
+  } catch (error) { result.error = error.message; }
+  finally {
+    try {
+      if (owned.length) {
+        const {error} = await supabase.from('patient_connect_contacts').delete().in('phone',owned);
+        if (error) throw error;
+        const {data,error:checkError} = await supabase.from('patient_connect_contacts').select('phone').in('phone',owned);
+        if (checkError || data.length) throw new Error('Cleanup verification failed');
+      }
+      result.cleanup = 'complete';
+    } catch (_) { result.cleanup = 'failed'; result.success = false; result.syntheticPhones = owned; }
+  }
+  sendJson(response, result.success ? 200 : 503, result);
+}
+
 const server = http.createServer(async (request, response) => {
   const url = new URL(
     request.url,
@@ -1933,6 +1976,22 @@ const server = http.createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/api/campaigns/contacts/check') {
     if (!requireAuthentication(request, response, true)) return;
     await checkContactRegistry(response);
+    return;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/campaigns/contacts/test') {
+    if (!requireAuthentication(request, response, true)) return;
+    try {
+      const body = JSON.parse(await readRequestBody(request, 1024));
+      if (body.confirm !== 'TEST_REGISTRY_ONLY') return sendJson(response, 400, {success:false});
+      await testContactRegistry(response);
+    } catch (_) { sendJson(response, 400, {success:false}); }
+    return;
+  }
+  if (request.method === 'GET' && url.pathname === '/campaigns/registry-test') {
+    if (!requireAuthentication(request, response)) return;
+    response.writeHead(200, {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
+    response.end(`<!doctype html><meta charset="utf-8"><title>Registry test</title><h1>Contact registry dry run</h1><p>Synthetic contacts only. No WhatsApp messages will be sent.</p><button id="run">Run registry test</button><pre id="result"></pre><script>document.getElementById('run').onclick=async function(){this.disabled=true;try{const r=await fetch('/api/campaigns/contacts/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'TEST_REGISTRY_ONLY'})});document.getElementById('result').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('result').textContent='Test request failed'}finally{this.disabled=false}};</script>`);
     return;
   }
 
