@@ -56,6 +56,7 @@ const MSG_NEGATIVE =
   `\u{1F449} *What specifically made you feel this way, and how can I improve?*\n\n` +
   `I take every piece of feedback very seriously and personally. ` +
   `I value your trust and truly hope to have the chance to make it right. \u{1F499}\n\n` +
+  `If you wish, you can also share an honest public review: ${GOOGLE_REVIEW_LINK}\n\n` +
   `\u2014 Dr. Mina`;
 
 const MSG_POSITIVE =
@@ -1773,6 +1774,34 @@ async function getCampaignConsent(phone) {
   return { consentAttested: data?.consent_verified === true && Boolean(data.consent_date && data.consent_source && data.consent_verified_by), optedOut: data?.opted_out !== false };
 }
 
+// Exact unsubscribe commands; do not interpret ordinary clinical text as STOP.
+function isOptOutCommand(text) {
+  const normalized = String(text || '').normalize('NFKC').toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[.!?،؟]+$/g, '').trim().replace(/\s+/g, ' ');
+  return new Set(['stop', 'unsubscribe', 'opt out', 'opt-out', 'cancel subscription',
+    'إلغاء الاشتراك', 'الغاء الاشتراك', 'إيقاف الرسائل', 'ايقاف الرسائل', 'وقف الرسائل']).has(normalized);
+}
+
+async function recordContactOptOut(phone) {
+  const cleanPhone = normalizePhone(phone);
+  if (!supabase || !/^[1-9][0-9]{9,14}$/.test(cleanPhone)) throw new Error('Opt-out registry unavailable or invalid phone.');
+  const now = new Date().toISOString();
+  // Only update opt-out fields; preserve existing consent evidence.
+  const { error } = await supabase.from('patient_connect_contacts').upsert({
+    phone: cleanPhone, opted_out: true, opted_out_at: now, updated_at: now
+  }, { onConflict: 'phone', defaultToNull: false });
+  if (error) throw new Error('Opt-out registry write failed.');
+}
+
+async function isContactOptedOut(phone) {
+  if (!supabase) throw new Error('Opt-out lookup unavailable.');
+  const {data, error} = await supabase.from('patient_connect_contacts')
+    .select('opted_out').eq('phone', normalizePhone(phone)).maybeSingle();
+  if (error) throw new Error('Opt-out lookup failed.');
+  return data?.opted_out === true;
+}
+
 // Read-only registry readiness check: no patient records returned or modified.
 async function checkContactRegistry(response) {
   try {
@@ -2075,6 +2104,10 @@ const server = http.createServer(async (request, response) => {
         return;
       }
       const cleanPhone = normalizePhone(phone);
+      if (await isContactOptedOut(cleanPhone)) {
+        sendJson(response, 409, {success:false,error:'Contact has opted out of review requests.'});
+        return;
+      }
       const payload = JSON.stringify({
         messaging_product:'whatsapp',to:cleanPhone,type:'template',
         template:{name:'dr_mina_review_request',language:{code:'en'},
@@ -2280,10 +2313,9 @@ const server = http.createServer(async (request, response) => {
     try {
       const data = JSON.parse(rawBody.toString('utf8'));
 
-      const webhookValue =
-        data.entry?.[0]
-          ?.changes?.[0]
-          ?.value;
+      for (const entry of (data.entry || [])) {
+      for (const change of (entry.changes || [])) {
+      const webhookValue = change.value;
 
       const statuses = webhookValue?.statuses || [];
       if (statuses.length) {
@@ -2291,7 +2323,7 @@ const server = http.createServer(async (request, response) => {
         await updateCampaignDeliveryStatuses(statuses);
       }
 
-      const message = webhookValue?.messages?.[0];
+      for (const message of (webhookValue?.messages || [])) {
 
       const incomingMedia = getIncomingMediaPayload(message);
 
@@ -2326,6 +2358,21 @@ const server = http.createServer(async (request, response) => {
       else if (message && message.type === 'text') {
         const from = message.from;
         const text = message.text.body.trim();
+        if (isOptOutCommand(text)) {
+          try {
+            await recordContactOptOut(from);
+          } catch (_) {
+            // Ask Meta to retry rather than acknowledging an unrecorded opt-out.
+            sendJson(response, 503, {success:false,error:'Opt-out persistence unavailable.'});
+            return;
+          }
+          awaitingComplaint = loadComplaints();
+          delete awaitingComplaint[from];
+          saveComplaints(awaitingComplaint);
+          await saveMessageToSupabase({phone:from,direction:'incoming',message:text,
+            status:'opted_out',whatsappMessageId:message.id || null,isRead:false});
+          continue;
+        }
         const rating = Number(text);
 
         console.log(`Message from ${from}: ${text}`);
@@ -2344,6 +2391,11 @@ const server = http.createServer(async (request, response) => {
           replied: false,
           whatsappMessageId: message.id || null
         });
+
+        // Opted-out contacts remain in the inbox but do not enter review automation.
+        if (await isContactOptedOut(from)) {
+          continue;
+        }
 
         await forwardIncomingMessage(from, text);
 
@@ -2405,7 +2457,8 @@ const server = http.createServer(async (request, response) => {
               `Negative rating received: ${rating}/5. The patient was asked to explain the experience.`,
               {
                 rating,
-                status: 'awaiting_feedback'
+                status: 'awaiting_feedback',
+                googleReviewSent: true
               }
             );
 
@@ -2456,6 +2509,9 @@ const server = http.createServer(async (request, response) => {
         }
       }
 
+      } // end incoming messages
+      } // end changes
+      } // end entries
       response.writeHead(200);
       response.end('OK');
     } catch (error) {
