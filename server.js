@@ -2272,9 +2272,44 @@ const server = http.createServer(async (request, response) => {
       return sendJson(response,201,{success:true,campaignId:data,recipients:b.phones.length,status:'draft',messagesSent:0,bulkSending:'locked'});
     } catch (_) { return sendJson(response,503,{success:false,error:'Draft outcome not confirmed. Check campaign history before retrying.'}); }
   }
+  // Explicit approval and individual send controls. Disabled until both release gates open.
+  if (request.method === 'POST' && ['/api/campaigns/approve','/api/campaigns/send-one'].includes(url.pathname)) {
+    if (!requireAuthentication(request,response,true)) return;
+    if (request.headers['sec-fetch-site'] !== 'same-origin' ||
+        !String(request.headers['content-type'] || '').startsWith('application/json')) {
+      return sendJson(response,403,{success:false,error:'Same-origin JSON required.'});
+    }
+    if (process.env.PC_PILOT_ENABLED !== 'true' || !WA_TOKEN || !PHONE_NUMBER_ID ||
+        !supabase || (await campaignSafetyStatus()).locked) {
+      return sendJson(response,503,{success:false,error:'Pilot release is locked.'});
+    }
+    try {
+      const b=JSON.parse(await readRequestBody(request,4096));
+      if (typeof b.campaignId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b.campaignId))
+        return sendJson(response,400,{success:false,error:'Invalid campaign.'});
+      if (url.pathname === '/api/campaigns/approve') {
+        if (b.confirm !== 'APPROVE_EXACT_PILOT' || !Array.isArray(b.phones) ||
+            b.phones.length<1 || b.phones.length>5 || new Set(b.phones).size!==b.phones.length ||
+            b.phones.some(p=>typeof p!=='string'||!/^[1-9][0-9]{9,14}$/.test(p)))
+          return sendJson(response,400,{success:false,error:'Explicit approval of exact recipients required.'});
+        const {data,error}=await supabase.rpc('pc_approve_pilot',{p_campaign:b.campaignId,p_phones:b.phones});
+        if(error || data!==true) return sendJson(response,409,{success:false,error:'Approval not confirmed. Check campaign history and consent.'});
+        return sendJson(response,200,{success:true,status:'running',messagesSent:0});
+      }
+      if (b.confirm !== 'SEND_ONE_APPROVED_RECIPIENT' || typeof b.phone!=='string' || !/^[1-9][0-9]{9,14}$/.test(b.phone))
+        return sendJson(response,400,{success:false,error:'Explicit confirmation of one recipient required.'});
+      const result=await attemptPilotRecipient(b.campaignId,b.phone);
+      return sendJson(response,result.status==='accepted'?200:409,{success:result.status==='accepted',...result,
+        note:result.status==='accepted'?'Accepted by Meta; wait for confirmed delivery.':'Attempt not confirmed as accepted. Inspect history; do not retry uncertain outcomes.'});
+    } catch (_) {
+      return sendJson(response,503,{success:false,error:'Outcome not confirmed. Check campaign history; do not retry an uncertain attempt.'});
+    }
+  }
   if (request.method === 'GET' && url.pathname === '/api/campaigns/safety') {
     if (!requireAuthentication(request,response,true)) return;
-    return sendJson(response,200,{success:true,...await campaignSafetyStatus(),bulkSending:'locked'});
+    const gate=await campaignSafetyStatus();
+    const pilotEnabled=process.env.PC_PILOT_ENABLED==='true' && Boolean(WA_TOKEN && PHONE_NUMBER_ID && supabase) && !gate.locked;
+    return sendJson(response,200,{success:true,...gate,pilotEnabled,bulkSending:'locked'});
   }
 
   /* Explicit single-recipient test; no bulk API is exposed. */
