@@ -2191,14 +2191,37 @@ const server = http.createServer(async (request, response) => {
         return sendJson(response,400,{success:false,error:'Provide 1–100 valid international phone numbers.'});
       }
       const phones = [...new Set(b.phones)];
-      let eligible = 0;
+      const eligiblePhones = [];
       for (const phone of phones) {
         const c = await getCampaignConsent(phone);
-        if (c.consentAttested && !c.optedOut) eligible++;
+        if (c.consentAttested && !c.optedOut) eligiblePhones.push(phone);
       }
+      const eligible = eligiblePhones.length;
       const gate = await campaignSafetyStatus();
-      return sendJson(response,200,{success:true,unique:phones.length,duplicates:b.phones.length-phones.length,eligible,held:phones.length-eligible,pilotLimit:5,locked:gate.locked,messagesSent:0});
+      return sendJson(response,200,{success:true,unique:phones.length,duplicates:b.phones.length-phones.length,eligible,eligiblePhones,held:phones.length-eligible,pilotLimit:5,locked:gate.locked,messagesSent:0});
     } catch (_) { return sendJson(response,503,{success:false,error:'Preview unavailable; sending remains blocked.'}); }
+  }
+  // Create a draft only. The database atomically rechecks consent and duplicates.
+  if (request.method === 'POST' && url.pathname === '/api/campaigns/drafts') {
+    if (!requireAuthentication(request,response,true)) return;
+    if (request.headers['sec-fetch-site'] !== 'same-origin' ||
+        !String(request.headers['content-type'] || '').startsWith('application/json')) {
+      return sendJson(response,403,{success:false,error:'Same-origin JSON required.'});
+    }
+    try {
+      const b = JSON.parse(await readRequestBody(request,4096));
+      const name = typeof b.name === 'string' ? b.name.trim() : '';
+      if (b.confirm !== 'CREATE_DRAFT_NO_SEND' || !name || name.length > 80 ||
+          /[<>\r\n]/.test(name) || !Array.isArray(b.phones) || b.phones.length < 1 ||
+          b.phones.length > 5 || new Set(b.phones).size !== b.phones.length ||
+          b.phones.some(p => typeof p !== 'string' || !/^[1-9][0-9]{9,14}$/.test(p))) {
+        return sendJson(response,400,{success:false,error:'Confirm a named draft with one to five distinct valid contacts.'});
+      }
+      if (!supabase) return sendJson(response,503,{success:false,error:'Draft database unavailable.'});
+      const {data,error} = await supabase.rpc('pc_prepare_pilot_draft',{p_name:name,p_phones:b.phones});
+      if (error || typeof data !== 'string') return sendJson(response,409,{success:false,error:'Draft not confirmed. Check consent, existing campaign records and campaign history before retrying.'});
+      return sendJson(response,201,{success:true,campaignId:data,recipients:b.phones.length,status:'draft',messagesSent:0,bulkSending:'locked'});
+    } catch (_) { return sendJson(response,503,{success:false,error:'Draft outcome not confirmed. Check campaign history before retrying.'}); }
   }
   if (request.method === 'GET' && url.pathname === '/api/campaigns/safety') {
     if (!requireAuthentication(request,response,true)) return;
