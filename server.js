@@ -1786,6 +1786,16 @@ async function campaignSafetyStatus() {
   } catch (_) { return {locked:true,reason:'Safety database unavailable'}; }
 }
 
+// Fail closed: this release permits only the explicitly configured self-test.
+function pilotScopeMatches(campaignId, phones) {
+  const allowedCampaign=process.env.PC_PILOT_CAMPAIGN_ID || '';
+  const allowedPhone=process.env.PC_PILOT_PHONE || '';
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(allowedCampaign)
+    && /^[1-9][0-9]{9,14}$/.test(allowedPhone)
+    && campaignId===allowedCampaign && Array.isArray(phones)
+    && phones.length===1 && phones[0]===allowedPhone;
+}
+
 // Single-recipient pilot transport. No retries, and no automatic campaign execution.
 async function sendClaimedPilotTemplate(phone) {
   const payload = JSON.stringify({
@@ -1812,6 +1822,7 @@ async function sendClaimedPilotTemplate(phone) {
   });
 }
 async function attemptPilotRecipient(campaignId,phone) {
+  if (!pilotScopeMatches(campaignId,[phone])) return {status:'locked',attempted:false};
   if (process.env.PC_PILOT_ENABLED !== 'true' || !WA_TOKEN || !PHONE_NUMBER_ID || !supabase)
     return {status:'locked',attempted:false};
   if ((await campaignSafetyStatus()).locked) return {status:'locked',attempted:false};
@@ -1832,6 +1843,7 @@ async function attemptPilotRecipient(campaignId,phone) {
     p_campaign:campaignId,p_phone:phone,p_state:outcome.state,p_message_id:outcome.messageId
   });
   if(finishError){await tripCampaignSafety();throw new Error('Attempt outcome not recorded; sending locked for reconciliation. Do not retry.');}
+  await tripCampaignSafety(); // One claim consumes the self-test release, including uncertain outcomes.
   return {status:outcome.state,attempted,messageId:outcome.messageId};
 }
 
@@ -2292,12 +2304,14 @@ const server = http.createServer(async (request, response) => {
             b.phones.length<1 || b.phones.length>5 || new Set(b.phones).size!==b.phones.length ||
             b.phones.some(p=>typeof p!=='string'||!/^[1-9][0-9]{9,14}$/.test(p)))
           return sendJson(response,400,{success:false,error:'Explicit approval of exact recipients required.'});
+        if (!pilotScopeMatches(b.campaignId,b.phones)) return sendJson(response,403,{success:false,error:'Only the authorised self-test may be approved.'});
         const {data,error}=await supabase.rpc('pc_approve_pilot',{p_campaign:b.campaignId,p_phones:b.phones});
         if(error || data!==true) return sendJson(response,409,{success:false,error:'Approval not confirmed. Check campaign history and consent.'});
         return sendJson(response,200,{success:true,status:'running',messagesSent:0});
       }
       if (b.confirm !== 'SEND_ONE_APPROVED_RECIPIENT' || typeof b.phone!=='string' || !/^[1-9][0-9]{9,14}$/.test(b.phone))
         return sendJson(response,400,{success:false,error:'Explicit confirmation of one recipient required.'});
+      if (!pilotScopeMatches(b.campaignId,[b.phone])) return sendJson(response,403,{success:false,error:'Only the authorised self-test recipient may be sent.'});
       const result=await attemptPilotRecipient(b.campaignId,b.phone);
       return sendJson(response,result.status==='accepted'?200:409,{success:result.status==='accepted',...result,
         note:result.status==='accepted'?'Accepted by Meta; wait for confirmed delivery.':'Attempt not confirmed as accepted. Inspect history; do not retry uncertain outcomes.'});
@@ -2308,7 +2322,7 @@ const server = http.createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/api/campaigns/safety') {
     if (!requireAuthentication(request,response,true)) return;
     const gate=await campaignSafetyStatus();
-    const pilotEnabled=process.env.PC_PILOT_ENABLED==='true' && Boolean(WA_TOKEN && PHONE_NUMBER_ID && supabase) && !gate.locked;
+    const pilotEnabled=process.env.PC_PILOT_ENABLED==='true' && Boolean(WA_TOKEN && PHONE_NUMBER_ID && supabase) && !gate.locked && pilotScopeMatches(url.searchParams.get('campaign_id'),[process.env.PC_PILOT_PHONE]);
     return sendJson(response,200,{success:true,...gate,pilotEnabled,bulkSending:'locked'});
   }
 
