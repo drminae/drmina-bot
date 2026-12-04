@@ -1797,11 +1797,16 @@ function pilotScopeMatches(campaignId, phones) {
 }
 
 // Single-recipient pilot transport. No retries, and no automatic campaign execution.
-async function sendClaimedPilotTemplate(phone) {
+function validPilotGreeting(value) {
+  return typeof value==='string' && value.length>=1 && value.length<=60 &&
+    (value==='your child' || value==='your family' || /^\p{L}[\p{L}\p{M}'’-]*$/u.test(value));
+}
+async function sendClaimedPilotTemplate(phone,greeting) {
+  if (!validPilotGreeting(greeting)) throw new Error('Invalid pilot greeting');
   const payload = JSON.stringify({
     messaging_product:'whatsapp',to:phone,type:'template',
     template:{name:'dr_mina_review_request',language:{code:'en'},
-      components:[{type:'body',parameters:[{type:'text',text:'Parent / Guardian'}]}]}
+      components:[{type:'body',parameters:[{type:'text',text:greeting}]}]}
   });
   return new Promise(resolve=>{
     const req=https.request({hostname:'graph.facebook.com',path:`/${WA_API_VERSION}/${PHONE_NUMBER_ID}/messages`,method:'POST',headers:{Authorization:`Bearer ${WA_TOKEN}`,'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)}},res=>{
@@ -1835,8 +1840,13 @@ async function attemptPilotRecipient(campaignId,phone) {
     const consent=await getCampaignConsent(phone);
     const gate=await campaignSafetyStatus();
     if(consent.consentAttested && !consent.optedOut && !gate.locked && !campaignSafetyTripped) {
+      const {data:recipient,error:greetingError}=await supabase.from('review_campaign_recipients')
+        .select('patient_names').eq('campaign_id',campaignId).eq('phone',phone).single();
+      if (greetingError || !recipient) throw new Error('Greeting lookup unavailable');
+      const greeting=recipient.patient_names===null?'your child':recipient.patient_names;
+      if (!validPilotGreeting(greeting)) throw new Error('Invalid saved greeting');
       attempted=true;
-      outcome=await sendClaimedPilotTemplate(phone);
+      outcome=await sendClaimedPilotTemplate(phone,greeting);
     }
   } catch (_) {outcome={state:attempted?'unknown':'failed',messageId:null};}
   const {error:finishError}=await supabase.rpc('pc_finish_pilot_attempt',{
@@ -2279,7 +2289,9 @@ const server = http.createServer(async (request, response) => {
         return sendJson(response,400,{success:false,error:'Confirm a named draft with one to five distinct valid contacts.'});
       }
       if (!supabase) return sendJson(response,503,{success:false,error:'Draft database unavailable.'});
-      const {data,error} = await supabase.rpc('pc_prepare_pilot_draft',{p_name:name,p_phones:b.phones});
+      if (!Array.isArray(b.greetings) || b.greetings.length!==b.phones.length || !b.greetings.every(validPilotGreeting))
+        return sendJson(response,400,{success:false,error:'Refresh the campaign page and provide one valid greeting per recipient.'});
+      const {data,error} = await supabase.rpc('pc_prepare_named_pilot_draft',{p_name:name,p_phones:b.phones,p_greetings:b.greetings});
       if (error || typeof data !== 'string') return sendJson(response,409,{success:false,error:'Draft not confirmed. Check consent, existing campaign records and campaign history before retrying.'});
       return sendJson(response,201,{success:true,campaignId:data,recipients:b.phones.length,status:'draft',messagesSent:0,bulkSending:'locked'});
     } catch (_) { return sendJson(response,503,{success:false,error:'Draft outcome not confirmed. Check campaign history before retrying.'}); }
