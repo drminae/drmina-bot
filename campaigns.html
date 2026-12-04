@@ -106,7 +106,7 @@ async function showPilotControls(id,name,status,items){
  const version=++pilotViewVersion;
  $('pilotControls').hidden=false;$('approvePilot').disabled=true;$('pilotSendChoices').replaceChildren();$('pilotActionStatus').textContent='';
  $('pilotReleaseStatus').textContent='Checking release lock…';
- let gate;try{gate=await historyFetch('/api/campaigns/safety')}catch(_){if(version===pilotViewVersion)$('pilotReleaseStatus').textContent='Release status unavailable. Sending blocked.';return}
+ let gate;try{gate=await historyFetch('/api/campaigns/safety?campaign_id='+encodeURIComponent(id))}catch(_){if(version===pilotViewVersion)$('pilotReleaseStatus').textContent='Release status unavailable. Sending blocked.';return}
  if(version!==pilotViewVersion)return;
  $('pilotReleaseStatus').textContent=gate.pilotEnabled?'Pilot release enabled. Explicit approval and consent required.':'Pilot release LOCKED — approval and sending disabled.';
  const phones=items.map(r=>r.phone);
