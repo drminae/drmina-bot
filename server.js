@@ -1786,6 +1786,55 @@ async function campaignSafetyStatus() {
   } catch (_) { return {locked:true,reason:'Safety database unavailable'}; }
 }
 
+// Single-recipient pilot transport. No retries, and no automatic campaign execution.
+async function sendClaimedPilotTemplate(phone) {
+  const payload = JSON.stringify({
+    messaging_product:'whatsapp',to:phone,type:'template',
+    template:{name:'dr_mina_review_request',language:{code:'en'},
+      components:[{type:'body',parameters:[{type:'text',text:'Parent / Guardian'}]}]}
+  });
+  return new Promise(resolve=>{
+    const req=https.request({hostname:'graph.facebook.com',path:`/${WA_API_VERSION}/${PHONE_NUMBER_ID}/messages`,method:'POST',headers:{Authorization:`Bearer ${WA_TOKEN}`,'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)}},res=>{
+      let data='';res.on('data',chunk=>{data+=chunk;if(data.length>65536)req.destroy()});
+      res.on('error',()=>resolve({state:'unknown',messageId:null}));
+      res.on('aborted',()=>resolve({state:'unknown',messageId:null}));
+      res.on('end',()=>{
+        let parsed;try{parsed=JSON.parse(data)}catch(_){parsed={}}
+        const id=parsed.messages?.[0]?.id;
+        if(res.statusCode>=200 && res.statusCode<300 && typeof id==='string' && id.length>0 && id.length<=512)
+          return resolve({state:'accepted',messageId:id});
+        resolve({state:'unknown',messageId:null});
+      });
+    });
+    req.on('error',()=>resolve({state:'unknown',messageId:null}));
+    req.setTimeout(15000,()=>req.destroy());
+    req.end(payload);
+  });
+}
+async function attemptPilotRecipient(campaignId,phone) {
+  if (process.env.PC_PILOT_ENABLED !== 'true' || !WA_TOKEN || !PHONE_NUMBER_ID || !supabase)
+    return {status:'locked',attempted:false};
+  if ((await campaignSafetyStatus()).locked) return {status:'locked',attempted:false};
+  const {data:claimed,error} = await supabase.rpc('pc_claim_pilot_recipient',{p_campaign:campaignId,p_phone:phone});
+  if(error) throw new Error('Reservation outcome not confirmed; inspect campaign history.');
+  if(claimed!==true) return {status:'blocked',attempted:false};
+  let outcome={state:'failed',messageId:null};
+  let attempted=false;
+  try {
+    const consent=await getCampaignConsent(phone);
+    const gate=await campaignSafetyStatus();
+    if(consent.consentAttested && !consent.optedOut && !gate.locked && !campaignSafetyTripped) {
+      attempted=true;
+      outcome=await sendClaimedPilotTemplate(phone);
+    }
+  } catch (_) {outcome={state:attempted?'unknown':'failed',messageId:null};}
+  const {error:finishError}=await supabase.rpc('pc_finish_pilot_attempt',{
+    p_campaign:campaignId,p_phone:phone,p_state:outcome.state,p_message_id:outcome.messageId
+  });
+  if(finishError){await tripCampaignSafety();throw new Error('Attempt outcome not recorded; sending locked for reconciliation. Do not retry.');}
+  return {status:outcome.state,attempted,messageId:outcome.messageId};
+}
+
 // Read authoritative consent from the permanent registry; fail closed.
 async function getCampaignConsent(phone) {
   if (!supabase || !/^[0-9]{10,15}$/.test(phone)) throw new Error('Consent lookup unavailable.');
