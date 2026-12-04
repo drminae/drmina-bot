@@ -1787,9 +1787,9 @@ async function recordContactOptOut(phone) {
   const cleanPhone = normalizePhone(phone);
   if (!supabase || !/^[1-9][0-9]{9,14}$/.test(cleanPhone)) throw new Error('Opt-out registry unavailable or invalid phone.');
   const now = new Date().toISOString();
-  // Only update opt-out fields; preserve existing consent evidence.
+  // Revoke active consent while preserving existing consent evidence.
   const { error } = await supabase.from('patient_connect_contacts').upsert({
-    phone: cleanPhone, opted_out: true, opted_out_at: now, updated_at: now
+    phone: cleanPhone, consent_verified: false, opted_out: true, opted_out_at: now, updated_at: now
   }, { onConflict: 'phone', defaultToNull: false });
   if (error) throw new Error('Opt-out registry write failed.');
 }
