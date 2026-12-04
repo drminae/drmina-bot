@@ -1783,15 +1783,22 @@ function isOptOutCommand(text) {
     'إلغاء الاشتراك', 'الغاء الاشتراك', 'إيقاف الرسائل', 'ايقاف الرسائل', 'وقف الرسائل']).has(normalized);
 }
 
-async function recordContactOptOut(phone) {
+async function recordContactOptOut(phone, source, actor) {
   const cleanPhone = normalizePhone(phone);
   if (!supabase || !/^[1-9][0-9]{9,14}$/.test(cleanPhone)) throw new Error('Opt-out registry unavailable or invalid phone.');
+  try {
+    const {error} = await supabase.rpc('pc_change_consent', {
+      p_phone: cleanPhone, p_action: 'opt_out', p_source: source,
+      p_actor: actor, p_consent_date: null, p_expected_version: null
+    });
+    if (!error) return;
+  } catch (_) { /* Preserve withdrawal even if the audit transaction is unavailable. */ }
   const now = new Date().toISOString();
-  // Revoke active consent while preserving existing consent evidence.
-  const { error } = await supabase.from('patient_connect_contacts').upsert({
+  const {error} = await supabase.from('patient_connect_contacts').upsert({
     phone: cleanPhone, consent_verified: false, opted_out: true, opted_out_at: now, updated_at: now
-  }, { onConflict: 'phone', defaultToNull: false });
-  if (error) throw new Error('Opt-out registry write failed.');
+  }, {onConflict: 'phone', defaultToNull: false});
+  console.error('CONSENT AUDIT FAILURE: withdrawal transaction failed; fallback registry write ' + (error ? 'failed' : 'succeeded') + '. Audit reconciliation required.');
+  throw new Error('Opt-out audit unavailable. Refresh status before retrying.');
 }
 
 async function isContactOptedOut(phone) {
@@ -1856,7 +1863,7 @@ async function testCampaignReservation(response) {
 async function testContactRegistry(response) {
   const phones = Array.from({length: 4}, () => '000' + crypto.randomInt(100000000, 999999999));
   const owned = [];
-  const result = {success: false, messagesSent: 0, bulkSending: 'locked', testVersion: 'registry-write-v1'};
+  const result = {success: false, messagesSent: 0, bulkSending: 'locked', testVersion: 'registry-write-v2'};
   const allowed = async phone => {
     const flags = await getCampaignConsent(phone);
     return flags.consentAttested === true && flags.optedOut === false;
@@ -1867,7 +1874,7 @@ async function testContactRegistry(response) {
     const {data: existing, error: lookupError} = await table().select('phone').in('phone', phones);
     if (lookupError || existing.length) throw new Error('Synthetic identifier collision or lookup failure');
     const evidence = {consent_verified: true, consent_date: new Date().toISOString(), consent_source: 'SYNTHETIC_TEST', consent_verified_by: 'SYNTHETIC_TEST'};
-    for (const [i, flags] of [evidence, {consent_verified:false}, {...evidence, opted_out:true}].entries()) {
+    for (const [i, flags] of [evidence, {consent_verified:false}, {...evidence, consent_verified:false, opted_out:true}].entries()) {
       const {error} = await table().insert({phone:phones[i], ...flags});
       if (error) throw new Error('Synthetic insert failed');
       owned.push(phones[i]);
@@ -1876,7 +1883,7 @@ async function testContactRegistry(response) {
     result.unverifiedBlocked = !(await allowed(phones[1]));
     result.optedOutBlocked = !(await allowed(phones[2]));
     result.unknownBlocked = !(await allowed(phones[3]));
-    const {error: updateError} = await table().update({opted_out:true, opted_out_at:new Date().toISOString(), updated_at:new Date().toISOString()}).eq('phone',phones[0]);
+    const {error: updateError} = await table().update({consent_verified:false, opted_out:true, opted_out_at:new Date().toISOString(), updated_at:new Date().toISOString()}).eq('phone',phones[0]);
     if (updateError) throw new Error('Synthetic update failed');
     result.revokedConsentBlocked = !(await allowed(phones[0]));
     result.success = ['verifiedAllowed','unverifiedBlocked','optedOutBlocked','unknownBlocked','revokedConsentBlocked'].every(k => result[k] === true);
@@ -2060,23 +2067,25 @@ const server = http.createServer(async (request, response) => {
         sendJson(response,400,{success:false,error:'Invalid or unconfirmed preference change.'}); return;
       }
       if (!supabase) throw new Error('Registry unavailable');
+      const session = verifySession(parseCookies(request).drmina_session);
+      if (!session?.username) { sendJson(response,403,{success:false,error:'Authenticated actor required.'}); return; }
       if (b.action === 'opt_out') {
-        await recordContactOptOut(phone);
+        await recordContactOptOut(phone, 'Manual opt-out recorded in inbox', session.username);
       } else {
         const source = typeof b.source === 'string' ? b.source.trim() : '';
         const date = new Date(b.date);
-        const session = verifySession(parseCookies(request).drmina_session);
         if (source.length < 5 || source.length > 500 || typeof b.date !== 'string' || !Number.isFinite(date.getTime()) || date.getTime() > Date.now() || !session?.username) {
           sendJson(response,400,{success:false,error:'Provide valid consent date and evidence.'}); return;
         }
-        const {data: old,error: readError} = await supabase.from('patient_connect_contacts').select('updated_at,opted_out_at').eq('phone',phone).maybeSingle();
-        if (readError) throw readError;
-        if ((old?.updated_at || null) !== b.version || (old?.opted_out_at && date.getTime() <= new Date(old.opted_out_at).getTime())) {
-          sendJson(response,409,{success:false,error:'Refresh status. New consent must be later than the last opt-out.'}); return;
+        if (b.version !== null && (typeof b.version !== 'string' || !Number.isFinite(Date.parse(b.version)))) {
+          sendJson(response,400,{success:false,error:'Refresh consent status first.'}); return;
         }
-        const fields = {consent_verified:true,consent_date:date.toISOString(),consent_source:source,consent_verified_by:session.username,opted_out:false,updated_at:new Date().toISOString()};
-        const result = old ? await supabase.from('patient_connect_contacts').update(fields).eq('phone',phone).eq('updated_at',old.updated_at).select('phone') : await supabase.from('patient_connect_contacts').insert({phone,...fields}).select('phone');
-        if (result.error || result.data?.length !== 1) {
+        const result = await supabase.rpc('pc_change_consent', {
+          p_phone: phone, p_action: 'opt_in', p_source: source,
+          p_actor: session.username, p_consent_date: date.toISOString(),
+          p_expected_version: b.version
+        });
+        if (result.error) {
           sendJson(response,409,{success:false,error:'Consent not saved. Refresh and check the registry.'}); return;
         }
       }
@@ -2421,7 +2430,7 @@ const server = http.createServer(async (request, response) => {
         const text = message.text.body.trim();
         if (isOptOutCommand(text)) {
           try {
-            await recordContactOptOut(from);
+            await recordContactOptOut(from, 'Incoming WhatsApp unsubscribe command', 'WhatsApp webhook');
           } catch (_) {
             // Ask Meta to retry rather than acknowledging an unrecorded opt-out.
             sendJson(response, 503, {success:false,error:'Opt-out persistence unavailable.'});
