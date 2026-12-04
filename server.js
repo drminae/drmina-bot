@@ -2024,6 +2024,28 @@ const server = http.createServer(async (request, response) => {
     return;
   }
 
+  // Read-only consent preferences for the authenticated inbox.
+  if (request.method === 'GET' && url.pathname === '/api/inbox/consent') {
+    if (!requireAuthentication(request, response, true)) return;
+    const phone = normalizePhone(url.searchParams.get('phone'));
+    if (!/^[1-9][0-9]{9,14}$/.test(phone)) {
+      sendJson(response, 400, {success:false,error:'Invalid phone number.'}); return;
+    }
+    try {
+      if (!supabase) throw new Error('Database unavailable');
+      const {data,error} = await supabase.from('patient_connect_contacts')
+        .select('consent_verified,consent_date,consent_source,consent_verified_by,opted_out,opted_out_at')
+        .eq('phone',phone).maybeSingle();
+      if (error) throw error;
+      const verified = data?.consent_verified === true && Boolean(data.consent_date && data.consent_source && data.consent_verified_by);
+      const status = !data ? 'unknown' : data.opted_out === true ? 'opted_out' : verified && data.opted_out === false ? 'verified' : 'unverified';
+      sendJson(response,200,{success:true,status,contact:data});
+    } catch (_) {
+      sendJson(response,503,{success:false,error:'Consent registry unavailable.'});
+    }
+    return;
+  }
+
   if (request.method === 'GET' && url.pathname === '/api/campaigns/contacts/check') {
     if (!requireAuthentication(request, response, true)) return;
     await checkContactRegistry(response);
