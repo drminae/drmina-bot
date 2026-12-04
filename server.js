@@ -2034,7 +2034,7 @@ const server = http.createServer(async (request, response) => {
     try {
       if (!supabase) throw new Error('Database unavailable');
       const {data,error} = await supabase.from('patient_connect_contacts')
-        .select('consent_verified,consent_date,consent_source,consent_verified_by,opted_out,opted_out_at')
+        .select('consent_verified,consent_date,consent_source,consent_verified_by,opted_out,opted_out_at,updated_at')
         .eq('phone',phone).maybeSingle();
       if (error) throw error;
       const verified = data?.consent_verified === true && Boolean(data.consent_date && data.consent_source && data.consent_verified_by);
@@ -2043,6 +2043,45 @@ const server = http.createServer(async (request, response) => {
     } catch (_) {
       sendJson(response,503,{success:false,error:'Consent registry unavailable.'});
     }
+    return;
+  }
+
+  // Explicit review-request consent changes; never sends a message.
+  if (request.method === 'POST' && url.pathname === '/api/inbox/consent') {
+    if (!requireAuthentication(request, response, true)) return;
+    if (request.headers['sec-fetch-site'] !== 'same-origin' ||
+        !String(request.headers['content-type'] || '').startsWith('application/json')) {
+      sendJson(response,403,{success:false,error:'Same-origin JSON request required.'}); return;
+    }
+    try {
+      const b = JSON.parse(await readRequestBody(request, 8192));
+      const phone = normalizePhone(b.phone);
+      if (!/^[1-9][0-9]{9,14}$/.test(phone) || !['opt_in','opt_out'].includes(b.action) || b.confirm !== true) {
+        sendJson(response,400,{success:false,error:'Invalid or unconfirmed preference change.'}); return;
+      }
+      if (!supabase) throw new Error('Registry unavailable');
+      if (b.action === 'opt_out') {
+        await recordContactOptOut(phone);
+      } else {
+        const source = typeof b.source === 'string' ? b.source.trim() : '';
+        const date = new Date(b.date);
+        const session = verifySession(parseCookies(request).drmina_session);
+        if (source.length < 5 || source.length > 500 || typeof b.date !== 'string' || !Number.isFinite(date.getTime()) || date.getTime() > Date.now() || !session?.username) {
+          sendJson(response,400,{success:false,error:'Provide valid consent date and evidence.'}); return;
+        }
+        const {data: old,error: readError} = await supabase.from('patient_connect_contacts').select('updated_at,opted_out_at').eq('phone',phone).maybeSingle();
+        if (readError) throw readError;
+        if ((old?.updated_at || null) !== b.version || (old?.opted_out_at && date.getTime() <= new Date(old.opted_out_at).getTime())) {
+          sendJson(response,409,{success:false,error:'Refresh status. New consent must be later than the last opt-out.'}); return;
+        }
+        const fields = {consent_verified:true,consent_date:date.toISOString(),consent_source:source,consent_verified_by:session.username,opted_out:false,updated_at:new Date().toISOString()};
+        const result = old ? await supabase.from('patient_connect_contacts').update(fields).eq('phone',phone).eq('updated_at',old.updated_at).select('phone') : await supabase.from('patient_connect_contacts').insert({phone,...fields}).select('phone');
+        if (result.error || result.data?.length !== 1) {
+          sendJson(response,409,{success:false,error:'Consent not saved. Refresh and check the registry.'}); return;
+        }
+      }
+      sendJson(response,200,{success:true,messagesSent:0,bulkSending:'locked'});
+    } catch (_) { sendJson(response,503,{success:false,error:'Preference update unavailable. Refresh before retrying.'}); }
     return;
   }
 
