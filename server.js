@@ -2174,8 +2174,9 @@ const server = http.createServer(async (request, response) => {
         return;
       }
       const cleanPhone = normalizePhone(phone);
-      if (await isContactOptedOut(cleanPhone)) {
-        sendJson(response, 409, {success:false,error:'Contact has opted out of review requests.'});
+      const consent = await getCampaignConsent(cleanPhone);
+      if (consent.optedOut || !consent.consentAttested) {
+        sendJson(response, 409, {success:false,error:'Verified active consent is required; unknown, unverified or opted-out contacts are blocked.'});
         return;
       }
       const payload = JSON.stringify({
