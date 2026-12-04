@@ -1764,6 +1764,28 @@ async function reserveCampaignRecipient({ campaignId, phone, consentAttested, op
   return { reserved: true, id: data.id };
 }
 
+// Campaign-only safety latch. The persisted lock defaults to closed; no unlock route.
+let campaignSafetyTripped = false;
+async function tripCampaignSafety() {
+  campaignSafetyTripped = true;
+  try {
+    if (!supabase) throw new Error('Unavailable');
+    const {error} = await supabase.rpc('pc_lock_campaign_sending');
+    if (error) throw error;
+  } catch (_) {
+    console.error('Campaign safety lock persistence unavailable; local latch closed.');
+  }
+}
+async function campaignSafetyStatus() {
+  if (campaignSafetyTripped || !supabase) return {locked:true,reason:'Safety reconciliation required'};
+  try {
+    const {data,error} = await supabase.from('patient_connect_campaign_safety')
+      .select('locked,reason').eq('id',1).single();
+    if (error || !data || data.locked !== false) return {locked:true,reason:'Campaign release not approved or safety locked'};
+    return {locked:false,reason:'Safety gate open'};
+  } catch (_) { return {locked:true,reason:'Safety database unavailable'}; }
+}
+
 // Read authoritative consent from the permanent registry; fail closed.
 async function getCampaignConsent(phone) {
   if (!supabase || !/^[0-9]{10,15}$/.test(phone)) throw new Error('Consent lookup unavailable.');
@@ -1793,6 +1815,7 @@ async function recordContactOptOut(phone, source, actor) {
     });
     if (!error) return;
   } catch (_) { /* Preserve withdrawal even if the audit transaction is unavailable. */ }
+  await tripCampaignSafety();
   const now = new Date().toISOString();
   const {error} = await supabase.from('patient_connect_contacts').upsert({
     phone: cleanPhone, consent_verified: false, opted_out: true, opted_out_at: now, updated_at: now
@@ -2154,6 +2177,34 @@ const server = http.createServer(async (request, response) => {
     return;
   }
 
+  // Read-only campaign preview; never writes contacts or sends messages.
+  if (request.method === 'POST' && url.pathname === '/api/campaigns/preview') {
+    if (!requireAuthentication(request,response,true)) return;
+    if (request.headers['sec-fetch-site'] !== 'same-origin' ||
+        !String(request.headers['content-type'] || '').startsWith('application/json')) {
+      return sendJson(response,403,{success:false,error:'Same-origin JSON required.'});
+    }
+    try {
+      const b = JSON.parse(await readRequestBody(request,16384));
+      if (!Array.isArray(b.phones) || b.phones.length < 1 || b.phones.length > 100 ||
+          b.phones.some(p => typeof p !== 'string' || !/^[1-9][0-9]{9,14}$/.test(p))) {
+        return sendJson(response,400,{success:false,error:'Provide 1–100 valid international phone numbers.'});
+      }
+      const phones = [...new Set(b.phones)];
+      let eligible = 0;
+      for (const phone of phones) {
+        const c = await getCampaignConsent(phone);
+        if (c.consentAttested && !c.optedOut) eligible++;
+      }
+      const gate = await campaignSafetyStatus();
+      return sendJson(response,200,{success:true,unique:phones.length,duplicates:b.phones.length-phones.length,eligible,held:phones.length-eligible,pilotLimit:5,locked:gate.locked,messagesSent:0});
+    } catch (_) { return sendJson(response,503,{success:false,error:'Preview unavailable; sending remains blocked.'}); }
+  }
+  if (request.method === 'GET' && url.pathname === '/api/campaigns/safety') {
+    if (!requireAuthentication(request,response,true)) return;
+    return sendJson(response,200,{success:true,...await campaignSafetyStatus(),bulkSending:'locked'});
+  }
+
   /* Explicit single-recipient test; no bulk API is exposed. */
   if (request.method === 'POST' && url.pathname === '/api/campaigns/test') {
     if (!requireAuthentication(request, response, true)) return;
@@ -2174,11 +2225,14 @@ const server = http.createServer(async (request, response) => {
         return;
       }
       const cleanPhone = normalizePhone(phone);
+      const gate = await campaignSafetyStatus();
+      if (gate.locked) return sendJson(response,503,{success:false,error:'Review sending safety lock is closed.'});
       const consent = await getCampaignConsent(cleanPhone);
       if (consent.optedOut || !consent.consentAttested) {
         sendJson(response, 409, {success:false,error:'Verified active consent is required; unknown, unverified or opted-out contacts are blocked.'});
         return;
       }
+      if (campaignSafetyTripped) return sendJson(response,503,{success:false,error:'Review sending safety lock is closed.'});
       const payload = JSON.stringify({
         messaging_product:'whatsapp',to:cleanPhone,type:'template',
         template:{name:'dr_mina_review_request',language:{code:'en'},
