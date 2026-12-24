@@ -2024,7 +2024,8 @@ const server = http.createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/health') {
     sendJson(response, 200, {
       success: true,
-      service: 'Dr Mina Review Assistant'
+      service: 'Dr Mina Review Assistant',
+      release: 'contact-workspace-v1'
     });
     return;
   }

@@ -49,6 +49,7 @@ $('file').addEventListener('change',async e=>{
   const head=data[0].map(x=>cellText(x).toLowerCase());
   const a=getCol(head,['mobile','phone','whatsapp number']);
   const b=getCol(head,['patient name','name','greeting']);
+  const linkNameCol=head.findIndex(v=>['patient name','child name','patient full name'].includes(v.replace(/^\uFEFF/,'').trim()));
   const c=getCol(head,['file number','file no','file id','mrn']);
   const consent=getCol(head,['whatsapp review consent','whatsapp marketing consent','consent verified?']);
   const optout=getCol(head,['opted out','opt-out','unsubscribe']);
@@ -60,9 +61,12 @@ $('file').addEventListener('change',async e=>{
    sourceCount++;
    const raw=cellText(r[a]),phone=normalPhone(raw),name=b<0?'':cellText(r[b]),fileNo=c<0?'':cellText(r[c]);
    if(!phone){invalid.push({phone:raw||'(blank)',name,fileNo,issue:'Invalid or missing phone'});continue}
-   if(!grouped.has(phone))grouped.set(phone,{phone,names:[],files:[],patientCount:0,consentStatuses:[],optedOut:false,approved:true});
+   if(!grouped.has(phone))grouped.set(phone,{phone,names:[],linkedNames:[],nameLinkSafe:true,files:[],patientCount:0,consentStatuses:[],optedOut:false,approved:true});
    const g=grouped.get(phone);g.patientCount++;
    if(name&&!g.names.includes(name))g.names.push(name);
+   const linkName=linkNameCol<0?'':cellText(r[linkNameCol]);
+   if(linkName&&!g.linkedNames.includes(linkName))g.linkedNames.push(linkName);
+   if(/e[+-]?\d+$/i.test(raw))g.nameLinkSafe=false;
    if(fileNo&&!g.files.includes(fileNo))g.files.push(fileNo);
    g.consentStatuses.push(consent>=0?consentStatus(r[consent]):'Unverified');
    g.optedOut ||= optout>=0&&isOptedOut(r[optout]);
@@ -74,11 +78,12 @@ $('file').addEventListener('change',async e=>{
    g.eligible=!g.optedOut&&g.approved&&g.consentStatuses.every(s=>s==='Attested');
    return g;
   });
-  for(const g of rows.filter(g=>g.names.length).slice(0,100)){
+  for(const g of rows.filter(g=>g.nameLinkSafe&&g.linkedNames.length).slice(0,100)){
     const label=document.createElement('label'),box=document.createElement('input');
-    box.type='checkbox';box.value=g.phone;label.append(box,document.createTextNode(' '+g.phone+' — '+g.names.join(', ')));$('pcLinkChoices').append(label);
+    box.type='checkbox';box.value=g.phone;label.append(box,document.createTextNode(' '+g.phone+' — '+g.linkedNames.join(', ')));$('pcLinkChoices').append(label);
   }
   $('pcLinkNames').disabled=true;
+  $('pcLinkStatus').textContent='Name linking requires an explicit Patient Name or Child Name column and a full, non-scientific-notation phone number.';
   const eligible=rows.filter(g=>g.eligible).length,held=rows.length-eligible;
   $('summary').textContent=`${sourceCount} patient rows · ${rows.length} unique valid numbers · ${eligible} spreadsheet-eligible · ${held} held/excluded · ${invalid.length} invalid phone rows`;
   $('preview').innerHTML=rows.map(g=>`<tr><td>${esc(g.phone)}</td><td>${esc(pilotGreeting(g))}</td><td>${g.patientCount}</td><td>${esc(g.names.join(' | ')||'Not provided')}</td><td>${esc(g.files.join(' | ')||'Not provided')}</td><td class="${g.eligible?'success':'error'}">${esc(g.status)}</td></tr>`).join('')+invalid.map(g=>`<tr><td>${esc(g.phone)}</td><td>—</td><td>—</td><td>${esc(g.name)}</td><td>${esc(g.fileNo)}</td><td class="error">${esc(g.issue)} — excluded</td></tr>`).join('');
@@ -93,7 +98,7 @@ $('pcLinkNames').onclick=async()=>{
  for(const phone of selected){
    if(version!==importVersion)break;
    const g=rows.find(x=>x.phone===phone);if(!g)continue;
-   try{const r=await fetch('/api/inbox/profile-import',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,patients:g.names,confirm:true})});const j=await r.json();if(!r.ok||!j.success)throw Error(j.error||'Import failed');ok++;}
+   try{const r=await fetch('/api/inbox/profile-import',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,patients:g.linkedNames,confirm:true})});const j=await r.json();if(!r.ok||!j.success)throw Error(j.error||'Import failed');ok++;}
    catch(e){failed++;errors.push(phone+': '+e.message);}
  }
  if(version!==importVersion)return;
