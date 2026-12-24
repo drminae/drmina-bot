@@ -4,6 +4,7 @@
 body{font:15px system-ui,Arial;background:#f4f8f6;color:#193b31;margin:0}main{max-width:1050px;margin:28px auto;padding:0 18px}.panel{background:white;border:1px solid #dce9e2;border-radius:14px;padding:22px;margin:16px 0}h1{font-size:26px}h2{font-size:19px}button,.button{background:#08785a;color:white;border:0;border-radius:8px;padding:11px 17px;cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}input{padding:10px;border:1px solid #b6c9be;border-radius:7px;max-width:100%}label{display:block;margin:12px 0 6px;font-weight:600}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px;text-align:left;border-bottom:1px solid #e2e9e5;vertical-align:top}th{background:#eff8f3}.muted{color:#557064}.warning{background:#fff4df;border-radius:8px;padding:12px}.error{color:#a52b25}.success{color:#126744}.scroll{overflow:auto;max-height:390px}a{color:#08785a}.small{font-size:12px}.status{white-space:nowrap}
 </style></head><body><main><p><a href="/inbox">← Back to Patient Connect inbox</a></p><h1>📨 Bulk Campaigns</h1><p class="warning"><strong>Preparation and controlled pilot edition.</strong> This version does not send bulk messages. Your existing inbox and rating automation are unchanged. Use only contacts with appropriate WhatsApp marketing opt-in.</p>
 <section class="panel"><h2>1. Import and preview contacts</h2><p>Supported: CSV and Excel (.xlsx). The file is parsed in your browser; it is not uploaded to the server. Required: WhatsApp/mobile number column. Consent and opt-out fields are checked when present. Contacts on HOLD are never counted as eligible. Patient name and file number are optional. Multiple patient records sharing a phone number become <strong>one recipient</strong>.</p><input id="file" type="file" accept=".csv,.xlsx"><p id="summary" class="muted">No file selected.</p><div class="scroll"><table><thead><tr><th>WhatsApp Number</th><th>Greeting</th><th>Patients</th><th>Patient Names</th><th>File Numbers</th><th>Consent / eligibility</th></tr></thead><tbody id="preview"></tbody></table></div><p id="issues" class="muted"></p></section>
+<section class="panel"><h2>Link patient names to existing inbox contacts</h2><p>Optional: import authorised names only from the preview above. Matching contacts retain existing linked patients. No file numbers, consent changes or messages are submitted. The feature is restricted to the designated self-test contact until hospital data approval.</p><div id="pcLinkChoices"></div><button id="pcLinkNames" type="button" disabled>Link selected patient names</button><p id="pcLinkStatus" role="status" class="muted"></p></section>
 <section class="panel"><h2>2. Approved Meta template</h2><p><strong>dr_mina_review_request</strong> · English · Marketing</p><p>Greeting maps to <code>{{1}}</code>. File numbers stay internal. The original 1–5 response automation remains in the inbox webhook.</p></section>
 <section class="panel"><h2>3. Controlled pilot sending</h2><p class="warning">Legacy test sending is disabled. Use the registered consent check, create a pilot draft, and open Campaign History to approve exact recipients and send individually. Sending remains unavailable while the release lock is active.</p></section>
 <section class="panel"><h2>4. Bulk sending</h2><p class="warning">Bulk sending remains disabled. You can prepare a draft for up to five verified recipients. Pilot approval and individual sending require a separate release and explicit confirmation. Google review invitations must not be selectively offered based on rating.</p><p><button type="button" id="registryPreview">Check registered consent (no sending)</button></p><p id="registryPreviewStatus" role="status" class="muted">Import an authorised list first. Only phone numbers, not names or file numbers, are submitted for the consent check. Spreadsheet opt-outs are excluded. Registry eligibility alone is not approval to send.</p><div id="pilotDraft" hidden><h3>Prepare pilot draft (1–5 recipients)</h3><p>Only contacts approved in the spreadsheet and verified in the registry appear here. The selected first name or generic greeting is saved for the message; full names and file numbers are not submitted. Select recipients individually. Saving a draft does not send or approve messages.</p><label for="draftName">Campaign name (no patient details)</label><input id="draftName" maxlength="80" value="Review pilot"><div id="draftChoices" class="scroll"></div><p id="draftStatus" role="status" class="muted"></p><button id="saveDraft" type="button" disabled>Save draft — no sending</button></div><p><button disabled>Start Bulk Campaign — Locked</button></p></section>
@@ -34,7 +35,7 @@ function isOptedOut(v){
 }
 function approved(v){return /^(approved|eligible|ready to send|yes|true)\b/i.test(cellText(v))}
 $('file').addEventListener('change',async e=>{
- const version=++importVersion;rows=[];$('pilotDraft').hidden=true;$('draftChoices').replaceChildren();$('saveDraft').disabled=true;$('registryPreviewStatus').textContent='Import a list and check registered consent.';const file=e.target.files[0];if(!file)return;
+ const version=++importVersion;rows=[];$('pcLinkChoices').replaceChildren();$('pcLinkNames').disabled=true;$('pcLinkStatus').textContent='';$('pilotDraft').hidden=true;$('draftChoices').replaceChildren();$('saveDraft').disabled=true;$('registryPreviewStatus').textContent='Import a list and check registered consent.';const file=e.target.files[0];if(!file)return;
  try{
   let data;
   if(file.name.toLowerCase().endsWith('.csv'))data=csvParse(await file.text());
@@ -73,12 +74,32 @@ $('file').addEventListener('change',async e=>{
    g.eligible=!g.optedOut&&g.approved&&g.consentStatuses.every(s=>s==='Attested');
    return g;
   });
+  for(const g of rows.filter(g=>g.names.length).slice(0,100)){
+    const label=document.createElement('label'),box=document.createElement('input');
+    box.type='checkbox';box.value=g.phone;label.append(box,document.createTextNode(' '+g.phone+' — '+g.names.join(', ')));$('pcLinkChoices').append(label);
+  }
+  $('pcLinkNames').disabled=true;
   const eligible=rows.filter(g=>g.eligible).length,held=rows.length-eligible;
   $('summary').textContent=`${sourceCount} patient rows · ${rows.length} unique valid numbers · ${eligible} spreadsheet-eligible · ${held} held/excluded · ${invalid.length} invalid phone rows`;
   $('preview').innerHTML=rows.map(g=>`<tr><td>${esc(g.phone)}</td><td>${esc(pilotGreeting(g))}</td><td>${g.patientCount}</td><td>${esc(g.names.join(' | ')||'Not provided')}</td><td>${esc(g.files.join(' | ')||'Not provided')}</td><td class="${g.eligible?'success':'error'}">${esc(g.status)}</td></tr>`).join('')+invalid.map(g=>`<tr><td>${esc(g.phone)}</td><td>—</td><td>—</td><td>${esc(g.name)}</td><td>${esc(g.fileNo)}</td><td class="error">${esc(g.issue)} — excluded</td></tr>`).join('');
   $('issues').textContent='Preview only. No contacts are uploaded or sent. Only the Patients/first sheet is read; review any other sheets separately. Spreadsheet eligibility does NOT authorise sending: server-side consent, opt-out and duplicate-send checks are still required.';
  }catch(err){$('summary').textContent=err.message;$('preview').innerHTML='';$('issues').textContent='No messages have been sent.';rows=[]}
 });
+$('pcLinkChoices').onchange=()=>{$('pcLinkNames').disabled=!$('pcLinkChoices').querySelector('input:checked')};
+$('pcLinkNames').onclick=async()=>{
+ const version=importVersion,selected=[...$('pcLinkChoices').querySelectorAll('input:checked')].map(x=>x.value);
+ if(!selected.length||!confirm('Link the selected names to existing contacts? Confirm you have approval to store these details. No messages will be sent.'))return;
+ $('pcLinkNames').disabled=true;let ok=0,failed=0;const errors=[];
+ for(const phone of selected){
+   if(version!==importVersion)break;
+   const g=rows.find(x=>x.phone===phone);if(!g)continue;
+   try{const r=await fetch('/api/inbox/profile-import',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,patients:g.names,confirm:true})});const j=await r.json();if(!r.ok||!j.success)throw Error(j.error||'Import failed');ok++;}
+   catch(e){failed++;errors.push(phone+': '+e.message);}
+ }
+ if(version!==importVersion)return;
+ $('pcLinkStatus').textContent=ok+' linked · '+failed+' not linked · 0 messages sent. '+errors.join(' | ');
+ $('pcLinkNames').disabled=false;
+};
 function selectedDraftPhones(){return Array.from($('draftChoices').querySelectorAll('input:checked')).map(x=>x.value)}
 function updateDraftButton(){const n=selectedDraftPhones().length;$('saveDraft').disabled=draftBusy||n<1||n>5||!$('draftName').value.trim();$('draftStatus').textContent=n+' selected (maximum 5).'}
 $('draftChoices').addEventListener('change',updateDraftButton);$('draftName').addEventListener('input',updateDraftButton);
@@ -148,3 +169,4 @@ async function loadTests(){
 $('refreshTests').addEventListener('click',loadTests);
 loadHistory();loadTests();
 </script></body></html>
+

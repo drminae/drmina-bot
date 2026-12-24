@@ -7,6 +7,7 @@ const os = require('os');
 const { spawn } = require('child_process');
 const ffmpegPath = require('ffmpeg-static');
 const { createClient } = require('@supabase/supabase-js');
+const contactProfile = require('./contact-profile');
 
 /* =========================================================
    SETTINGS
@@ -237,7 +238,8 @@ function verifySession(token) {
 
 function isAuthenticated(request) {
   const cookies = parseCookies(request);
-  return Boolean(verifySession(cookies.drmina_session));
+  const session=verifySession(cookies.drmina_session);
+  return Boolean(INBOX_USERNAME && INBOX_PASSWORD && session?.username===INBOX_USERNAME);
 }
 
 function requireAuthentication(request, response, apiRoute = false) {
@@ -1297,7 +1299,7 @@ async function getInboxMessages(response, url) {
     .select(
       'phone,patient_name,direction,message,rating,status,google_review_sent,complaint,replied,reply_message,whatsapp_message_id,is_read,created_timestamp'
     )
-    .order('created_timestamp', { ascending: true })
+    .order('created_timestamp', { ascending: false })
     .limit(limit);
 
   if (phone) {
@@ -1317,7 +1319,7 @@ async function getInboxMessages(response, url) {
 
   sendJson(response, 200, {
     success: true,
-    messages: data || []
+    messages: (data || []).reverse()
   });
 }
 
@@ -2001,6 +2003,21 @@ const server = http.createServer(async (request, response) => {
     request.url,
     `http://${request.headers.host}`
   );
+
+  // Contact management is independent of WhatsApp transport and campaign consent.
+  if (['/api/inbox/profile','/api/inbox/profile-index','/api/inbox/profile-import'].includes(url.pathname)) {
+    if (!requireAuthentication(request,response,true)) return;
+    const session=verifySession(parseCookies(request).drmina_session);
+    if (!INBOX_USERNAME || !INBOX_PASSWORD || session?.username!==INBOX_USERNAME)
+      return sendJson(response,403,{success:false,error:'Authorised inbox account required.'});
+    return contactProfile.handle({db:supabase,request,response,url,readBody:readRequestBody,sendJson,actor:session.username});
+  }
+  if (request.method==='GET' && url.pathname==='/contact-profile-ui.js') {
+    if (!requireAuthentication(request,response,true)) return;
+    response.writeHead(200,{'Content-Type':'application/javascript; charset=utf-8','Cache-Control':'no-store'});
+    response.end(fs.readFileSync(path.join(__dirname,'contact-profile-ui.js'),'utf8'));
+    return;
+  }
 
   /* Health check */
 
@@ -2757,3 +2774,4 @@ server.listen(PORT, () => {
     );
   }
 });
+
