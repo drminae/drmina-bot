@@ -15,7 +15,17 @@ window.pcRatingsFor=function(messages) {
     .sort((a,b)=>(dt(b.created_timestamp)?.getTime()||0)-(dt(a.created_timestamp)?.getTime()||0))
     .filter(m=>{const k=messageKey(m);if(seen.has(k))return false;seen.add(k);return true;});
 };
-window.pcDisplayName=c=>index[c.phone]?.parent_name||c.patientName||'';
+// A contact name is not necessarily a patient's name. Prefer the explicit
+// parent/contact name, then the previously saved name, then linked patients.
+function pcResolveName(c,p) {
+  const parent=String(p?.parent_name||'').trim(), saved=String(c?.patientName||'').trim();
+  const patients=[...new Set((Array.isArray(p?.patients)?p.patients:[]).map(x=>String(x||'').trim()).filter(Boolean))];
+  if(parent)return parent;
+  if(saved)return saved;
+  return patients.length?patients[0]+(patients.length>1?' +'+(patients.length-1):''):'';
+}
+window.pcDisplayName=c=>pcResolveName(c,index[c.phone]);
+window.pcLinkedCount=c=>(Array.isArray(index[c.phone]?.patients)?index[c.phone].patients:[]).filter(x=>String(x||'').trim()).length;
 window.pcHasConcern=c=>{const v=index[c.phone]?.concern||'none';return ['new','awaiting','contacted'].includes(v)||(v==='none'&&!!c.rating&&c.rating<=3)};
 window.pcHasFollowup=c=>!!index[c.phone]?.reminders?.some(r=>!r.done)||index[c.phone]?.tags?.includes('Follow-up')||window.pcHasConcern(c);
 async function api(url,body) {
@@ -90,7 +100,7 @@ function renderConversationTools(){
 }
 function populate(p){
   const c=current();if(!c)return;
-  const name=p.parent_name||c.patientName||c.phone;
+  const name=pcResolveName(c,p)||c.phone;
   profileName.textContent=name;profilePhone.textContent=c.phone;
   renderAvatar(profileAvatar,p.photo,initials(c));renderAvatar(chatAvatar,p.photo,initials(c));
   byId('pcParent').value=p.parent_name||'';byId('pcRelation').value=p.relationship||'';byId('pcPatients').value=(p.patients||[]).join('\n');
