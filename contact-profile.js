@@ -73,6 +73,20 @@ async function saveProfile(db,phone,version,profile,actor) {
   if(result.error)fail('Profile could not be saved.',503);
   return result.data;
 }
+// Import by exact phone, preserving existing verified identities and other profile data.
+function mergeFamilyImport(existing,input) {
+  const names=list(input.patients??[],20,v=>str(v,100)).filter(Boolean);
+  const parent=str(input.parent_name??'',100), relationship=str(input.relationship??'',20);
+  if(!names.length&&!parent)fail('No patient or contact names supplied.');
+  if(!RELATIONS.includes(relationship)||(!parent&&relationship))fail('Relationship requires an explicit contact name.');
+  const current={...empty(),...(existing||{})};
+  if(parent&&current.parent_name&&current.parent_name.toLowerCase()!==parent.toLowerCase())
+    fail('Existing contact name differs. Review it in the profile; import did not overwrite it.',409);
+  if(parent&&relationship&&current.relationship&&current.relationship!==relationship)
+    fail('Existing relationship differs. Review it in the profile; import did not overwrite it.',409);
+  return sanitizeProfile({...current,parent_name:current.parent_name||parent,relationship:current.relationship||relationship,
+    patients:[...new Set([...current.patients,...names])]});
+}
 async function handle({db,request,response,url,readBody,sendJson,actor,env=process.env}) {
   try {
     if(!db)fail('Profile storage unavailable.',503);
@@ -102,10 +116,8 @@ async function handle({db,request,response,url,readBody,sendJson,actor,env=proce
     await knownContact(db,phone);
     if(url.pathname==='/api/inbox/profile-import') {
       if(b.confirm!==true)fail('Confirm authorised name import first.');
-      const names=list(b.patients,20,v=>str(v,100)).filter(Boolean);
-      if(!names.length)fail('No patient names supplied.');
       const p=await loadProfile(db,phone);
-      const merged=sanitizeProfile({...empty(),...(p||{}),patients:[...new Set([...(p?.patients||[]),...names])]});
+      const merged=mergeFamilyImport(p,b);
       const saved=await saveProfile(db,phone,p?.version||null,merged,actor);
       return sendJson(response,200,{success:true,profile:summary(saved),messagesSent:0});
     }
@@ -115,4 +127,4 @@ async function handle({db,request,response,url,readBody,sendJson,actor,env=proce
     return sendJson(response,200,{success:true,profile:saved,messagesSent:0});
   }catch(e){return sendJson(response,e.status||(e instanceof SyntaxError?400:503),{success:false,error:e.status?e.message:(e instanceof SyntaxError?'Invalid JSON.':'Profile service unavailable.')});}
 }
-module.exports={handle,phoneOf,sanitizeProfile,mayWrite,empty,summary,saveProfile};
+module.exports={handle,phoneOf,sanitizeProfile,mayWrite,empty,summary,saveProfile,mergeFamilyImport};

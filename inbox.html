@@ -207,7 +207,7 @@
 .conversation-item .name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis}
 .conversation-item .time{flex:none}
 .conversation-item .preview,.pc-phone-line{display:block;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pc-phone-line{font-size:11px;color:var(--muted);margin-top:3px}
+.pc-phone-line{font-size:11px;color:var(--muted);margin-top:3px}.pc-parent-line{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#426189;font-size:12px;font-weight:650;margin-top:3px}
 .conversation-item .unread-badge{grid-column:3;grid-row:1}
 .conversation-item .menu-btn{grid-column:4;grid-row:1}
 </style></head>
@@ -343,7 +343,7 @@ function playDing(){try{const A=window.AudioContext||window.webkitAudioContext;c
 function browserNotify(c,m){if(Notification.permission==='granted'&&document.hidden)new Notification(repairText(window.pcDisplayName?.(c)||c.patientName||c.phone),{body:mediaPreviewText(m.message||'New WhatsApp message')})}
 function detectNew(){const incoming=state.messages.filter(x=>x.direction==='incoming'&&x.whatsapp_message_id);const ids=new Set(incoming.map(x=>x.whatsapp_message_id));if(!state.initialLoad){incoming.filter(x=>!state.lastIncomingIds.has(x.whatsapp_message_id)).forEach(m=>{const c=state.conversations.find(c=>c.phone===m.phone);playDing();browserNotify(c||{phone:m.phone},m);showToast(`New message from ${(c&&c.patientName)||m.phone}`)})}state.lastIncomingIds=ids;state.initialLoad=false}
 function updateTitle(){const n=state.conversations.reduce((s,c)=>s+c.unreadCount,0);document.title=n?`(${n}) Dr Mina Inbox`:'Dr Mina Inbox';$('inboxSummary').textContent=n?`${n} unread message${n===1?'':'s'}`:'All caught up'}
-function visibleConversations(){const q=search.value.trim().toLowerCase();return state.conversations.filter(c=>{if(state.filter==='unread'&&!c.unreadCount)return false;if(state.filter==='reviews'&&!c.rating)return false;if(state.filter==='followups'&&!window.pcHasFollowup?.(c))return false;if(state.filter==='concerns'&&!window.pcHasConcern?.(c))return false;if(!q)return true;return [c.phone,c.patientName,window.pcDisplayName?.(c),...(window.pcIndex?.[c.phone]?.patients||[]),...(window.pcIndex?.[c.phone]?.tags||[]),...c.messages.map(x=>x.message||'')].join(' ').toLowerCase().includes(q)})}
+function visibleConversations(){const q=search.value.trim().toLowerCase();return state.conversations.filter(c=>{if(state.filter==='unread'&&!c.unreadCount)return false;if(state.filter==='reviews'&&!c.rating)return false;if(state.filter==='followups'&&!window.pcHasFollowup?.(c))return false;if(state.filter==='concerns'&&!window.pcHasConcern?.(c))return false;if(!q)return true;return [c.phone,c.patientName,window.pcDisplayName?.(c),window.pcIndex?.[c.phone]?.parent_name,window.pcIndex?.[c.phone]?.relationship,...(window.pcIndex?.[c.phone]?.patients||[]),...(window.pcIndex?.[c.phone]?.tags||[]),...c.messages.map(x=>x.message||'')].join(' ').toLowerCase().includes(q)})}
 
 const CONV_PREF_KEY='patientConnectConversationPrefsV1';
 function loadConvPrefs(){try{return JSON.parse(localStorage.getItem(CONV_PREF_KEY)||'{}')||{}}catch{return{}}}
@@ -374,10 +374,10 @@ function renderList(){
  const arr=visibleConversations();
  if(!arr.length){renderedListHtml=null;list.innerHTML='<div class="empty">No conversations found.</div>';return}
  const nextHtml=arr.map(c=>{
-  const last=c.lastMessage,savedName=repairText(window.pcDisplayName?.(c)||c.patientName||''),name=savedName||c.phone,linkedCount=window.pcLinkedCount?.(c)||0,dir=last.direction==='outgoing'?'You: ':'',p=convPref(c.phone);
+  const last=c.lastMessage,family=window.pcFamilyLabels?.(c),savedName=repairText(family?.main||c.patientName||''),name=savedName||c.phone,contactName=repairText(family?.contact||''),linkedCount=family?.patients.length||0,dir=last.direction==='outgoing'?'You: ':'',p=convPref(c.phone);
   return `<button class="conversation-item ${state.selectedPhone===c.phone?'active':''} ${c.unreadCount?'unread':''} ${p.pinned?'is-pinned':''} ${p.favorite?'is-favorite':''}" data-phone="${esc(c.phone)}">
-   <span class="avatar">${esc(initials(c))}</span><span class="conv-main"><span class="conv-top"><span class="name">${esc(name)}</span><span class="time">${esc(time(last.created_timestamp))}</span></span>
-   ${savedName?'<span class="pc-phone-line">'+esc(c.phone)+(linkedCount?' · '+linkedCount+' linked patient'+(linkedCount===1?'':'s'):'')+'</span>':''}<span class="preview">${esc(dir+mediaPreviewText(last.message||''))}</span><span class="conv-foot">${c.rating?`<span class="rating pc-rating-${c.rating>=4?'good':c.rating===3?'mid':'low'}">&#11088; ${esc(c.rating)}/5</span>`:''}${window.pcHasConcern?.(c)?'<span class="pc-concern-badge">Follow-up</span>':''}</span></span>
+   <span class="avatar">${esc(initials(c))}</span><span class="conv-main"><span class="conv-top"><span class="name" title="${esc(name)}">${esc(name)}</span><span class="time">${esc(time(last.created_timestamp))}</span></span>
+   ${contactName?'<span class="pc-parent-line" title="'+esc(contactName)+'">'+esc(contactName)+'</span>':''}${savedName?'<span class="pc-phone-line">'+esc(c.phone)+(linkedCount?' · '+linkedCount+' linked patient'+(linkedCount===1?'':'s'):'')+'</span>':''}<span class="preview">${esc(dir+mediaPreviewText(last.message||''))}</span><span class="conv-foot">${c.rating?`<span class="rating pc-rating-${c.rating>=4?'good':c.rating===3?'mid':'low'}">&#11088; ${esc(c.rating)}/5</span>`:''}${window.pcHasConcern?.(c)?'<span class="pc-concern-badge">Follow-up</span>':''}</span></span>
    ${c.unreadCount?`<span class="unread-badge">${c.unreadCount}</span>`:''}<span class="menu-btn" title="Conversation menu" aria-label="Conversation menu">&#8942;</span></button>`
  }).join('');
  if(nextHtml===renderedListHtml)return;const oldTop=list.scrollTop;list.innerHTML=nextHtml;renderedListHtml=nextHtml;list.scrollTop=oldTop;

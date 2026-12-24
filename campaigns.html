@@ -4,7 +4,7 @@
 body{font:15px system-ui,Arial;background:#f4f8f6;color:#193b31;margin:0}main{max-width:1050px;margin:28px auto;padding:0 18px}.panel{background:white;border:1px solid #dce9e2;border-radius:14px;padding:22px;margin:16px 0}h1{font-size:26px}h2{font-size:19px}button,.button{background:#08785a;color:white;border:0;border-radius:8px;padding:11px 17px;cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}input{padding:10px;border:1px solid #b6c9be;border-radius:7px;max-width:100%}label{display:block;margin:12px 0 6px;font-weight:600}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px;text-align:left;border-bottom:1px solid #e2e9e5;vertical-align:top}th{background:#eff8f3}.muted{color:#557064}.warning{background:#fff4df;border-radius:8px;padding:12px}.error{color:#a52b25}.success{color:#126744}.scroll{overflow:auto;max-height:390px}a{color:#08785a}.small{font-size:12px}.status{white-space:nowrap}
 </style></head><body><main><p><a href="/inbox">← Back to Patient Connect inbox</a></p><h1>📨 Bulk Campaigns</h1><p class="warning"><strong>Preparation and controlled pilot edition.</strong> This version does not send bulk messages. Your existing inbox and rating automation are unchanged. Use only contacts with appropriate WhatsApp marketing opt-in.</p>
 <section class="panel"><h2>1. Import and preview contacts</h2><p>Supported: CSV and Excel (.xlsx). The file is parsed in your browser; it is not uploaded to the server. Required: WhatsApp/mobile number column. Consent and opt-out fields are checked when present. Contacts on HOLD are never counted as eligible. Patient name and file number are optional. Multiple patient records sharing a phone number become <strong>one recipient</strong>.</p><input id="file" type="file" accept=".csv,.xlsx"><p id="summary" class="muted">No file selected.</p><div class="scroll"><table><thead><tr><th>WhatsApp Number</th><th>Greeting</th><th>Patients</th><th>Patient Names</th><th>File Numbers</th><th>Consent / eligibility</th></tr></thead><tbody id="preview"></tbody></table></div><p id="issues" class="muted"></p></section>
-<section class="panel"><h2>Link patient names to existing inbox contacts</h2><p>Optional: import authorised names only from the preview above. Matching contacts retain existing linked patients. No file numbers, consent changes or messages are submitted. The feature is restricted to the designated self-test contact until hospital data approval.</p><div id="pcLinkChoices"></div><button id="pcLinkNames" type="button" disabled>Link selected patient names</button><p id="pcLinkStatus" role="status" class="muted"></p></section>
+<section class="panel"><h2>Link patient and parent names to existing inbox contacts</h2><p>Optional: match authorised patient and parent names by exact phone number. Patient Name and Parent Name (or Contact Name) columns may be imported together or separately. Optional Relationship: Mother, Father, Guardian, Patient or Other. Existing names are never silently overwritten. No file numbers, consent changes or messages are submitted. The feature is restricted to the designated self-test contact until hospital data approval.</p><div id="pcLinkChoices"></div><button id="pcLinkNames" type="button" disabled>Link selected family names</button><p id="pcLinkStatus" role="status" class="muted"></p></section>
 <section class="panel"><h2>2. Approved Meta template</h2><p><strong>dr_mina_review_request</strong> · English · Marketing</p><p>Greeting maps to <code>{{1}}</code>. File numbers stay internal. The original 1–5 response automation remains in the inbox webhook.</p></section>
 <section class="panel"><h2>3. Controlled pilot sending</h2><p class="warning">Legacy test sending is disabled. Use the registered consent check, create a pilot draft, and open Campaign History to approve exact recipients and send individually. Sending remains unavailable while the release lock is active.</p></section>
 <section class="panel"><h2>4. Bulk sending</h2><p class="warning">Bulk sending remains disabled. You can prepare a draft for up to five verified recipients. Pilot approval and individual sending require a separate release and explicit confirmation. Google review invitations must not be selectively offered based on rating.</p><p><button type="button" id="registryPreview">Check registered consent (no sending)</button></p><p id="registryPreviewStatus" role="status" class="muted">Import an authorised list first. Only phone numbers, not names or file numbers, are submitted for the consent check. Spreadsheet opt-outs are excluded. Registry eligibility alone is not approval to send.</p><div id="pilotDraft" hidden><h3>Prepare pilot draft (1–5 recipients)</h3><p>Only contacts approved in the spreadsheet and verified in the registry appear here. The selected first name or generic greeting is saved for the message; full names and file numbers are not submitted. Select recipients individually. Saving a draft does not send or approve messages.</p><label for="draftName">Campaign name (no patient details)</label><input id="draftName" maxlength="80" value="Review pilot"><div id="draftChoices" class="scroll"></div><p id="draftStatus" role="status" class="muted"></p><button id="saveDraft" type="button" disabled>Save draft — no sending</button></div><p><button disabled>Start Bulk Campaign — Locked</button></p></section>
@@ -47,9 +47,15 @@ $('file').addEventListener('change',async e=>{
   }else throw Error('Choose CSV or XLSX');
   if(data.length<2)throw Error('No data rows found');
   const head=data[0].map(x=>cellText(x).toLowerCase());
-  const a=getCol(head,['mobile','phone','whatsapp number']);
-  const b=getCol(head,['patient name','name','greeting']);
-  const linkNameCol=head.findIndex(v=>['patient name','child name','patient full name'].includes(v.replace(/^\uFEFF/,'').trim()));
+  const phoneCandidates=head.map((v,i)=>/mobile|phone|whatsapp number/.test(v)?i:-1).filter(i=>i>=0);
+  const whatsappCols=head.map((v,i)=>['whatsapp number','whatsapp phone','whatsapp mobile'].includes(v.replace(/^\uFEFF/,'').trim())?i:-1).filter(i=>i>=0);
+  const a=whatsappCols.length===1?whatsappCols[0]:getCol(head,['mobile','phone','whatsapp number']);
+  const unambiguousPhone=whatsappCols.length===1||(whatsappCols.length===0&&phoneCandidates.length===1);
+  const explicitCol=values=>head.findIndex(v=>values.includes(v.replace(/^\uFEFF/,'').trim()));
+  const linkNameCol=explicitCol(['patient name','child name','patient full name']);
+  const parentCol=explicitCol(['parent name','parent full name','guardian name','contact name']);
+  const relationshipCol=explicitCol(['relationship','parent relationship','guardian relationship']);
+  const b=linkNameCol>=0?linkNameCol:explicitCol(['name','greeting']);
   const c=getCol(head,['file number','file no','file id','mrn']);
   const consent=getCol(head,['whatsapp review consent','whatsapp marketing consent','consent verified?']);
   const optout=getCol(head,['opted out','opt-out','unsubscribe']);
@@ -61,11 +67,17 @@ $('file').addEventListener('change',async e=>{
    sourceCount++;
    const raw=cellText(r[a]),phone=normalPhone(raw),name=b<0?'':cellText(r[b]),fileNo=c<0?'':cellText(r[c]);
    if(!phone){invalid.push({phone:raw||'(blank)',name,fileNo,issue:'Invalid or missing phone'});continue}
-   if(!grouped.has(phone))grouped.set(phone,{phone,names:[],linkedNames:[],nameLinkSafe:true,files:[],patientCount:0,consentStatuses:[],optedOut:false,approved:true});
+   if(!grouped.has(phone))grouped.set(phone,{phone,names:[],linkedNames:[],parentNames:[],relationships:[],nameLinkSafe:unambiguousPhone,files:[],patientCount:0,consentStatuses:[],optedOut:false,approved:true});
    const g=grouped.get(phone);g.patientCount++;
    if(name&&!g.names.includes(name))g.names.push(name);
    const linkName=linkNameCol<0?'':cellText(r[linkNameCol]);
    if(linkName&&!g.linkedNames.includes(linkName))g.linkedNames.push(linkName);
+   const parent=parentCol<0?'':cellText(r[parentCol]);
+   const rawRelation=relationshipCol<0?'':cellText(r[relationshipCol]);
+   const relation=['Mother','Father','Guardian','Patient','Other'].find(v=>v.toLowerCase()===rawRelation.toLowerCase());
+   if(parent&&!g.parentNames.some(v=>v.toLowerCase()===parent.toLowerCase()))g.parentNames.push(parent);
+   if(rawRelation&&(!parent||!relation))g.nameLinkSafe=false;
+   if(relation&&!g.relationships.includes(relation))g.relationships.push(relation);
    if(/e[+-]?\d+$/i.test(raw))g.nameLinkSafe=false;
    if(fileNo&&!g.files.includes(fileNo))g.files.push(fileNo);
    g.consentStatuses.push(consent>=0?consentStatus(r[consent]):'Unverified');
@@ -76,14 +88,15 @@ $('file').addEventListener('change',async e=>{
   rows=[...grouped.values()].map(g=>{
    g.status=g.optedOut?'Opted out — excluded':g.consentStatuses.every(s=>s==='Attested')?(g.approved?'Attested; approved in sheet':'Verbal consent attested — HOLD'):'Consent unverified — HOLD';
    g.eligible=!g.optedOut&&g.approved&&g.consentStatuses.every(s=>s==='Attested');
+   if(g.parentNames.length>1||g.relationships.length>1)g.nameLinkSafe=false;
    return g;
   });
-  for(const g of rows.filter(g=>g.nameLinkSafe&&g.linkedNames.length).slice(0,100)){
+  for(const g of rows.filter(g=>g.nameLinkSafe&&(g.linkedNames.length||g.parentNames.length)).slice(0,100)){
     const label=document.createElement('label'),box=document.createElement('input');
-    box.type='checkbox';box.value=g.phone;label.append(box,document.createTextNode(' '+g.phone+' — '+g.linkedNames.join(', ')));$('pcLinkChoices').append(label);
+    box.type='checkbox';box.value=g.phone;label.append(box,document.createTextNode(' '+g.phone+' — '+(g.linkedNames.join(', ')||'No patient name')+(g.parentNames.length?' · Contact: '+g.parentNames[0]+(g.relationships.length?' ('+g.relationships[0]+')':''):'')));$('pcLinkChoices').append(label);
   }
   $('pcLinkNames').disabled=true;
-  $('pcLinkStatus').textContent='Name linking requires an explicit Patient Name or Child Name column and a full, non-scientific-notation phone number.';
+  $('pcLinkStatus').textContent='Family linking requires explicit Patient Name or Parent Name/Contact Name headers and full phone numbers. '+rows.filter(g=>!g.nameLinkSafe).length+' ambiguous/conflicting phone group(s) excluded.';
   const eligible=rows.filter(g=>g.eligible).length,held=rows.length-eligible;
   $('summary').textContent=`${sourceCount} patient rows · ${rows.length} unique valid numbers · ${eligible} spreadsheet-eligible · ${held} held/excluded · ${invalid.length} invalid phone rows`;
   $('preview').innerHTML=rows.map(g=>`<tr><td>${esc(g.phone)}</td><td>${esc(pilotGreeting(g))}</td><td>${g.patientCount}</td><td>${esc(g.names.join(' | ')||'Not provided')}</td><td>${esc(g.files.join(' | ')||'Not provided')}</td><td class="${g.eligible?'success':'error'}">${esc(g.status)}</td></tr>`).join('')+invalid.map(g=>`<tr><td>${esc(g.phone)}</td><td>—</td><td>—</td><td>${esc(g.name)}</td><td>${esc(g.fileNo)}</td><td class="error">${esc(g.issue)} — excluded</td></tr>`).join('');
@@ -98,7 +111,7 @@ $('pcLinkNames').onclick=async()=>{
  for(const phone of selected){
    if(version!==importVersion)break;
    const g=rows.find(x=>x.phone===phone);if(!g)continue;
-   try{const r=await fetch('/api/inbox/profile-import',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,patients:g.linkedNames,confirm:true})});const j=await r.json();if(!r.ok||!j.success)throw Error(j.error||'Import failed');ok++;}
+   try{const r=await fetch('/api/inbox/profile-import',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,patients:g.linkedNames,parent_name:g.parentNames[0]||'',relationship:g.relationships[0]||'',confirm:true})});const j=await r.json();if(!r.ok||!j.success)throw Error(j.error||'Import failed');ok++;}
    catch(e){failed++;errors.push(phone+': '+e.message);}
  }
  if(version!==importVersion)return;

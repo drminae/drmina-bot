@@ -15,17 +15,24 @@ window.pcRatingsFor=function(messages) {
     .sort((a,b)=>(dt(b.created_timestamp)?.getTime()||0)-(dt(a.created_timestamp)?.getTime()||0))
     .filter(m=>{const k=messageKey(m);if(seen.has(k))return false;seen.add(k);return true;});
 };
-// A contact name is not necessarily a patient's name. Prefer the explicit
-// parent/contact name, then the previously saved name, then linked patients.
-function pcResolveName(c,p) {
+// Linked patients are the primary inbox label; a contact's identity stays separate.
+function pcFamilyLabels(c,p) {
   const parent=String(p?.parent_name||'').trim(), saved=String(c?.patientName||'').trim();
   const patients=[...new Set((Array.isArray(p?.patients)?p.patients:[]).map(x=>String(x||'').trim()).filter(Boolean))];
-  if(parent)return parent;
-  if(saved)return saved;
-  return patients.length?patients[0]+(patients.length>1?' +'+(patients.length-1):''):'';
+  const relationship=String(p?.relationship||'').trim();
+  const main=patients.length?patients.slice(0,2).join(' & ')+(patients.length>2?' +'+(patients.length-2):''):(parent||saved);
+  let contact='';
+  if(parent&&patients.length){
+    if(relationship==='Patient'&&patients.length===1&&parent===patients[0])contact='';
+    else if(['Mother','Father','Guardian'].includes(relationship))contact='Parent: '+parent+' ('+relationship+')';
+    else contact='Contact: '+parent+(relationship?' ('+relationship+')':'');
+  }else if(!parent&&saved&&patients.length&&!patients.includes(saved))contact='Saved contact: '+saved;
+  return {main,contact,patients,relationship};
 }
+function pcResolveName(c,p){return pcFamilyLabels(c,p).main;}
 window.pcDisplayName=c=>pcResolveName(c,index[c.phone]);
-window.pcLinkedCount=c=>(Array.isArray(index[c.phone]?.patients)?index[c.phone].patients:[]).filter(x=>String(x||'').trim()).length;
+window.pcFamilyLabels=c=>pcFamilyLabels(c,index[c.phone]);
+window.pcLinkedCount=c=>pcFamilyLabels(c,index[c.phone]).patients.length;
 window.pcHasConcern=c=>{const v=index[c.phone]?.concern||'none';return ['new','awaiting','contacted'].includes(v)||(v==='none'&&!!c.rating&&c.rating<=3)};
 window.pcHasFollowup=c=>!!index[c.phone]?.reminders?.some(r=>!r.done)||index[c.phone]?.tags?.includes('Follow-up')||window.pcHasConcern(c);
 async function api(url,body) {
